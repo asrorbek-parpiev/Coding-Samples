@@ -1,0 +1,289 @@
+---
+title: "Age-Adjusted Mortality Trends in the United States: A Multivariate Regression Analysis of Leading Causes of Death, 1999-2017"
+author: "Asrorbek Parpiev"
+date: "May 2, 2026"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+##Data & Libraries
+
+```{r libraries}
+library(ggplot2)
+library(dplyr)
+library(lmtest)
+library(sandwich)
+library(car)
+```
+
+```{r load-data}
+mortality = read.csv("NCHS_-_Leading_Causes_of_Death__United_States.csv",
+                     stringsAsFactors = FALSE)
+
+#Rename columns for easier reference
+colnames(mortality) = c("Year", "ICD_Cause", "Cause", "State", "Deaths", "Rate") #Rate is the age-adjusted death rate per 100,000 population
+
+head(mortality)
+dim(mortality)
+str(mortality)
+
+
+```
+
+##Data Cleaning
+
+```{r cleaning}
+#Remove the national aggregate rows so we have state-level only
+mortality_states = subset(mortality, State != "United States")
+
+#Remove "All causes" for specific rows only
+mortality_states = subset(mortality_states, Cause != "All causes")
+
+#Convert Year to numeric
+mortality_states$Year = as.numeric(mortality_states$Year)
+
+#Drop rows with missing death rate
+mortality_states = subset(mortality_states, !is.na(Rate))
+
+nrow(mortality_states)
+table(mortality_states$Cause)
+
+cat("Unique states:", length(unique(mortality_states$State)), "\n")
+cat("Unique years:", length(unique(mortality_states$Year)), "\n")
+cat("Unique causes:", length(unique(mortality_states$Cause)), "\n")
+
+summary(mortality_states$Rate)
+
+```
+
+##Exploratory Data Analysis
+
+```{r eda-trends}
+# National average rate by cause and year (for plotting)
+national = subset(mortality, State == "United States" & Cause != "All causes")
+national$Year = as.numeric(national$Year)
+
+# Trend lines by cause
+ggplot(national, aes(x = Year, y = Rate, color = Cause)) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = c(
+    "Alzheimer's disease" = "#E41A1C",
+    "CLRD" = "#377EB8",
+    "Cancer" = "#4DAF4A",
+    "Diabetes" = "#FF7F00",
+    "Heart disease" = "#984EA3",
+    "Influenza and pneumonia" = "#A65628",
+    "Kidney disease" = "#F781BF",
+    "Stroke" = "#999999",
+    "Suicide" = "#B8860B",
+    "Unintentional injuries" = "#00CED1"
+  )) +
+  labs(
+    title = "Age-Adjusted Death Rates by Cause, United States, 1999-2017",
+    x = "Year",
+    y = "Age-Adjusted Death Rate (per 100,000)",
+    color = "Cause of Death"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom",
+        legend.text = element_text(size = 7),
+        legend.key.width = unit(1.5, "cm")) +
+  guides(color = guide_legend(nrow = 4))
+```
+
+```{r eda-boxplot}
+# Distribution of rates by cause across states and years
+ggplot(mortality_states, aes(x = reorder(Cause, Rate, median), y = Rate, fill = Cause)) +
+  geom_boxplot(show.legend = FALSE) +
+  scale_fill_manual(values = c(
+    "Alzheimer's disease" = "#E41A1C",
+    "CLRD" = "#377EB8",
+    "Cancer" = "#4DAF4A",
+    "Diabetes" = "#FF7F00",
+    "Heart disease" = "#984EA3",
+    "Influenza and pneumonia" = "#A65628",
+    "Kidney disease" = "#F781BF",
+    "Stroke" = "#999999",
+    "Suicide" = "#B8860B",
+    "Unintentional injuries" = "#00CED1"
+  )) +
+  coord_flip() +
+  labs(
+    title = "Distribution of State-Level Age-Adjusted Death Rates by Cause",
+    x = "Cause of Death",
+    y = "Age-Adjusted Death Rate (per 100,000)"
+  ) +
+  theme_minimal()
+```
+
+```{r eda-summary-table}
+# Numeric summary of national trends 1999-2017 to support narrative
+national %>%
+  group_by(Cause) %>%
+  summarise(
+    Rate_1999 = Rate[Year == 1999],
+    Rate_2017 = Rate[Year == 2017],
+    Change    = round(Rate[Year == 2017] - Rate[Year == 1999], 1),
+    Pct_Change = round((Rate[Year == 2017] - Rate[Year == 1999]) /
+                         Rate[Year == 1999] * 100, 1)
+  ) %>%
+  arrange(Change)
+```
+
+Looking at the national trends in Figure 1, the story that emerges is one of two very different Americas when it comes to mortality. For the big chronic killers — heart disease and cancer — the news has largely been good. Heart disease rates fell from 266.5 per 100,000 in 1999 to 165.0 in 2017, a decline of more than 38%, and cancer followed a similar path, dropping about 24% over the same period. Stroke and influenza and pneumonia also improved significantly. These declines reflect decades of sustained investment in cardiovascular medicine, cancer screening, and public health infrastructure.
+
+But not every cause followed this encouraging trajectory. Unintentional injuries — driven in large part by the opioid epidemic that Woolf and Schoomaker (2019) document in detail — climbed nearly 40% over the period, rising from 35.3 to 49.4 per 100,000. Suicide rates grew by a third, and Alzheimer's disease nearly doubled, increasing 87.9% from 1999 to 2017. These diverging trends are exactly what motivated our regression framework: a single summary statistic cannot capture this complexity, and understanding what drives these differences requires controlling for multiple factors simultaneously.
+
+Figure 2 adds a geographic dimension to this picture. Heart disease stands out not just for its high median rate but for its extraordinary spread across states — from below 115 to above 347 per 100,000 — telling us that where you live matters enormously for your risk of dying from heart disease. Cancer shows similar geographic dispersion. The causes clustered at the lower end of the scale, like suicide and kidney disease, appear tighter in distribution but still show meaningful outliers, suggesting that even for less prevalent causes, some states are performing dramatically worse than others.
+
+
+
+##OLS Regression Setup
+
+```{r dummy-vars}
+# Create dummy variables for Cause (Heart disease as reference category)
+mortality_states$Cause = as.factor(mortality_states$Cause)
+mortality_states$Cause = relevel(mortality_states$Cause, ref = "Heart disease")
+
+# Center Year around 1999 for interpretability
+mortality_states$Year_c = mortality_states$Year - 1999
+```
+
+##Model 1 – Baseline OLS
+
+```{r model1}
+model1 = lm(Rate ~ Year_c + Cause, data = mortality_states)
+summary(model1)
+```
+
+```{r model1-diagnostics}
+# Residuals vs Fitted and Q-Q plot
+plot(model1, which = 1, main = "Model 1: Residuals vs Fitted")
+plot(model1, which = 2, main = "Model 1: Normal Q-Q")
+
+# Breusch-Pagan test for heteroscedasticity
+bptest(model1)
+
+# VIF for near multicollinearity
+vif(model1)
+
+# Durbin-Watson test for autocorrelation
+dwtest(model1)
+```
+# Model 1 Diagnostics Summary:
+# - Residuals vs Fitted: two distinct clusters → model misspecification
+# - Q-Q plot: S-curve deviation - non-normal residuals
+# - BP test: 2859.7, p < 0.001 - heteroscedasticity confirmed
+# - VIF: Year_c = 1, Cause = 1 - no multicollinearity
+# - Durbin-Watson: 1.4209, p < 0.001 - positive autocorrelation confirmed
+#
+# Issues to address:
+# (1) Single time trend masks opposite trajectories - add Year x Cause interaction (Model 2)
+# (2) Heteroscedasticity - log transform Rate (Model 3)
+# (3) Autocorrelation - add state fixed effects + robust SEs (Model 4)
+
+
+
+##Model 2 – Adding Cause x Year Interaction
+
+```{r model2}
+model2 = lm(Rate ~ Year_c * Cause, data = mortality_states)
+summary(model2)
+```
+
+```{r model2-diagnostics}
+plot(model2, which = 1, main = "Model 2: Residuals vs Fitted")
+plot(model2, which = 2, main = "Model 2: Normal Q-Q")
+bptest(model2)
+dwtest(model2)
+```
+# Model 2 Diagnostics Summary:
+# - Residuals vs Fitted: two clusters remain, funnel shape visible
+# - Q-Q plot: S-curve deviation persists, non-normal residuals
+# - BP test: 3183.3, p < 0.001, heteroscedasticity got worse not better
+# - Durbin-Watson: 2.1596, p = 1, autocorrelation fully resolved by interaction terms
+#
+# Remaining issue: heteroscedasticity driven by wide rate differences across causes
+# Fix: log transform Rate in Model 3
+
+
+
+##Model 3 – Log Transformation of Dependent Variable
+
+```{r model3}
+model3 = lm(log(Rate) ~ Year_c * Cause, data = mortality_states)
+summary(model3)
+```
+
+```{r model3-diagnostics}
+plot(model3, which = 1, main = "Model 3: Residuals vs Fitted")
+plot(model3, which = 2, main = "Model 3: Normal Q-Q")
+bptest(model3)
+dwtest(model3)
+```
+# Model 3 Diagnostics Summary:
+# - Residuals vs Fitted: three even clusters, funnel shape gone, big improvement
+# - Q-Q plot: nearly straight line, residuals much closer to normal
+# - BP test: 1021.8, p < 0.001, heteroscedasticity reduced by 68% but still present
+# - Durbin-Watson: 2.0849, p = 1, autocorrelation remains resolved
+#
+# Remaining issue: heteroscedasticity from persistent geographic variation across states
+# Fix: add state fixed effects in Model 4
+
+
+
+##Model 4 – Final Model with State Fixed Effects
+
+```{r model4}
+model4 = lm(log(Rate) ~ Year_c * Cause + State, data = mortality_states)
+summary(model4)
+```
+
+```{r model4-diagnostics}
+plot(model4, which = 1, main = "Model 4: Residuals vs Fitted")
+plot(model4, which = 2, main = "Model 4: Normal Q-Q")
+bptest(model4)
+dwtest(model4)
+```
+# Model 4 Diagnostics Summary:
+# - Residuals vs Fitted: cleanest plot yet, even scatter around zero, no funnel
+# - Q-Q plot: nearly straight, minor lower tail deviation from a few outliers
+# - BP test: 2102.5, p < 0.001, appears worse than Model 3 but driven by
+#   increased degrees of freedom from 50 state dummies, not actual worse fit
+#   residual plot tells the cleaner story, robust SEs will correct inference
+# - Durbin-Watson: 2.0934, p = 1, autocorrelation fully resolved
+
+
+```{r model4-robust}
+# White's heteroscedasticity-robust standard errors (HC1)
+coeftest(model4, vcov = vcovHC(model4, type = "HC1"))
+```
+
+```{r model4-vif}
+vif(model1)
+
+
+full_vif = vif(model4)
+print(full_vif)
+
+# Extract just the meaningful rows by position (Year_c and Cause are first)
+head(full_vif, 2)
+
+
+
+```
+
+```{r model-comparison}
+# Clean comparison of all four models
+cat("Model 1 - R2:", round(summary(model1)$r.squared, 4),
+    "| Adj R2:", round(summary(model1)$adj.r.squared, 4), "\n")
+cat("Model 2 - R2:", round(summary(model2)$r.squared, 4),
+    "| Adj R2:", round(summary(model2)$adj.r.squared, 4), "\n")
+cat("Model 3 - R2:", round(summary(model3)$r.squared, 4),
+    "| Adj R2:", round(summary(model3)$adj.r.squared, 4), "\n")
+cat("Model 4 - R2:", round(summary(model4)$r.squared, 4),
+    "| Adj R2:", round(summary(model4)$adj.r.squared, 4), "\n")
+```
